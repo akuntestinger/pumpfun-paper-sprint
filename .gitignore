@@ -1,0 +1,3 @@
+# Generated verification outputs (regenerable with `node tools/sim.ts`).
+tools/out/*
+!tools/out/sim.summary.json

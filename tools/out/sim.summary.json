@@ -1,0 +1,62 @@
+{
+  "runs": [
+    {
+      "batches": 63369,
+      "fills": 1446,
+      "buys": 580,
+      "sells": 580,
+      "rejected": 259,
+      "failed": 27,
+      "distinctMints": 580,
+      "roundTripMints": 580,
+      "netPnlLamports": "-402931062",
+      "finalCashLamports": "9597068938",
+      "maxDrawdown": 0.040396219588492294,
+      "topCoins": [
+        {
+          "mint": "GAPWCmtX1e8X55jtFf7aJiSMP3krdxBg8gY5WKcWpump",
+          "pnlLamports": "9563943"
+        },
+        {
+          "mint": "7id6RjjRX9xfHMVX8STiGXvw7XY2vzRtTTcfnS9aKviZ",
+          "pnlLamports": "8456250"
+        },
+        {
+          "mint": "WstmBBNJmwgFvELhSYmY6fqyDnKUyZUjRaXnNevpump",
+          "pnlLamports": "5690582"
+        }
+      ],
+      "actionLogSha256": "0555443b01b1b8f1a9af77c5c8caf065774a313d1e86cf9258c9805796c622c4"
+    },
+    {
+      "batches": 63369,
+      "fills": 1446,
+      "buys": 580,
+      "sells": 580,
+      "rejected": 259,
+      "failed": 27,
+      "distinctMints": 580,
+      "roundTripMints": 580,
+      "netPnlLamports": "-402931062",
+      "finalCashLamports": "9597068938",
+      "maxDrawdown": 0.040396219588492294,
+      "topCoins": [
+        {
+          "mint": "GAPWCmtX1e8X55jtFf7aJiSMP3krdxBg8gY5WKcWpump",
+          "pnlLamports": "9563943"
+        },
+        {
+          "mint": "7id6RjjRX9xfHMVX8STiGXvw7XY2vzRtTTcfnS9aKviZ",
+          "pnlLamports": "8456250"
+        },
+        {
+          "mint": "WstmBBNJmwgFvELhSYmY6fqyDnKUyZUjRaXnNevpump",
+          "pnlLamports": "5690582"
+        }
+      ],
+      "actionLogSha256": "0555443b01b1b8f1a9af77c5c8caf065774a313d1e86cf9258c9805796c622c4"
+    }
+  ],
+  "deterministic": true,
+  "guardrails": true
+}

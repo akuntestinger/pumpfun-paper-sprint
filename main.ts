@@ -1,10 +1,41 @@
-// pumpfun-paper-sprint: broad lottery with ruthless exits (Approach B).
-// The grader runs `node /bot/main.ts`; the strategy lives in strategy.ts and the SDK
-// shim is the kit's sdk/ts/makefun-bot.ts, vendored byte for byte.
+// main.ts — entrypoint for the Pump.fun Paper Sprint bot.
+//
+// Speaks agent-fun/replay/v2 on stdin/stdout through the kit SDK
+// (vendor/makefun-bot.ts): the harness sends `hello`, then one `batch` per
+// slot, then `done`; the bot answers each batch with exactly one reply
+// carrying its `orders`, echoing the batch's `seq`. All trading decisions
+// live in strategy.ts (broad lottery + ruthless exits, locked constants).
+// Deterministic by construction: bigint lamports, no clock, no randomness,
+// no environment, no network. Diagnostics go to stderr only — stdout
+// carries replies and nothing else.
 
 import { runBot } from './vendor/makefun-bot.ts';
-import { createStrategy, DEFAULT_PARAMS } from './strategy.ts';
+import { createStrategy } from './strategy.ts';
 
-// A fresh copy of the defaults, so the strategy owns its parameters and nothing
-// in this file can mutate the shared DEFAULT_PARAMS object.
-await runBot(createStrategy({ ...DEFAULT_PARAMS }));
+const strategy = createStrategy();
+
+await runBot({
+  onHello(state) {
+    // Runs once, after `hello` and before the first batch. Nothing to
+    // decide yet — just note the run's parameters on stderr (stdout
+    // carries replies only, so it stays clean for the harness).
+    console.error(
+      `hello: capital=${state.hello.capital.lamports} lamports ` +
+        `max_positions=${state.hello.caps.max_open_positions} ` +
+        `max_orders_per_batch=${state.hello.caps.max_orders_per_batch} ` +
+        `latency_slots=${state.hello.latency_slots}`,
+    );
+  },
+  onBatch(state, batch) {
+    // One reply per batch: the orders decided on this slot.
+    return strategy.onBatch(state, batch);
+  },
+  onDone(state, done) {
+    // Runs once, after the final account (positions already flattened).
+    console.error(
+      `done: reason=${done.reason} batches=${state.seq + 1} ` +
+        `final_cash=${state.cash} lamports ` +
+        `open_positions=${state.positions.size}`,
+    );
+  },
+});

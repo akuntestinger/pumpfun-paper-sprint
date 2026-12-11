@@ -1,462 +1,798 @@
-// A local, dependency-free port of the kit's replay market model (harness sim/engine.ts and
-// sim/curve.ts), used only for fast offline parameter sweeps on the dev window. The bot never
-// imports this file; the grader's own engine is what scores. Kept faithful enough that a run here
-// should land on the same net PnL as `agentfun grade-local` for the same strategy.
+// tools/sim.ts — local replay harness for the Pump.fun Paper Sprint bot.
+//
+// Feeds the kit dev dataset to the bot exactly the way the grader's
+// agent-fun/replay/v2 harness does: a `hello` line, then one `batch` per
+// slot (events, marks, fills, account), then `done`. Orders decided on the
+// batch for slot s fill at slot s + 2 (latency_slots), against the bonding
+// curve's constant-product reserves, with the competition's fees
+// (protocol 95 bps + creator 30 bps fallbacks, base 5,000 + priority
+// 100,000 lamports per tx, 200 bps seeded failed-tx rate).
+//
+// This is a LOCAL approximation of the grader, written from the protocol
+// schema and the SDK docstrings — not the house harness (which lives in
+// kit/harness/ and is not read here). Approximations, stated plainly:
+//   * Fills execute against the post-trade reserves of the first slot with
+//     events at or after slot s + 2 (the real harness may use a different
+//     intra-slot ordering).
+//   * Failed transactions are decided by a deterministic hash of
+//     (seed, client_id); the real harness seeds its 200 bps failure rate
+//     its own way, so the exact failing orders may differ.
+//   * Slippage is checked against the decision-time reserves the bot saw.
+//   * The final flatten happens after the last event slot and its proceeds
+//     are folded into the final cash; the real harness reports flatten
+//     fills as `_flatten_` closes.
+// The official number comes from `grade-local` (run by the parent); this
+// tool exists to verify determinism, guardrails and approximate PnL.
+//
+// Usage:
+//   node tools/sim.ts [--kit <kit dir>] [--bot <repo dir>] [--out <prefix>]
+// Defaults: kit = ../../kit, bot = the repo root, out = tools/out/sim.
+// Runs the bot TWICE over the dataset and compares the action logs
+// byte for byte (the harness determinism gate). Writes, per run:
+//   <prefix>.run<N>.actions.log  — the bot's replies, one JSON line per batch
+//   <prefix>.run<N>.fills.jsonl  — every fill, in resolution order
+//   <prefix>.run<N>.equity.jsonl — per-batch equity snapshots (reporting)
+//   <prefix>.summary.json        — metrics + determinism verdict
 
-import { readdirSync, readFileSync } from 'node:fs';
-import { gunzipSync } from 'node:zlib';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  appendFileSync,
+  createReadStream,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
-import { BotState, type Batch, type Bot, type Fill, type Hello, type Mark, type Order } from '../vendor/makefun-bot.ts';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createGunzip } from 'node:zlib';
+import {
+  BPS,
+  BotState,
+  LAMPORTS_PER_SOL,
+  type Account,
+  type Batch,
+  type ChainEvent,
+  type Fill,
+  type Hello,
+  type Order,
+  type OrderInput,
+} from '../vendor/makefun-bot.ts';
 
-const BPS = 10_000n;
-const MASK = (1n << 64n) - 1n;
-const GAMMA = 0x9e3779b97f4a7c15n;
+// ---------------------------------------------------------------------------
+// Constants (from kit/competition.yaml — the same numbers hello carries)
+// ---------------------------------------------------------------------------
+
+const CAPITAL_LAMPORTS = 10_000_000_000n; // 10 SOL
+const MAX_OPEN_POSITIONS = 5;
+const MAX_ORDER_BPS_OF_REAL_RESERVE = 100; // 1%
+const MAX_ORDERS_PER_BATCH = 16;
+const LATENCY_SLOTS = 2;
+const PROTOCOL_BPS_FALLBACK = 95;
+const CREATOR_BPS_FALLBACK = 30;
+const BASE_FEE_LAMPORTS = 5_000n;
+const PRIORITY_FEE_LAMPORTS = 100_000n;
+const FAILED_TX_BPS = 200;
+const TX_FEE_LAMPORTS = BASE_FEE_LAMPORTS + PRIORITY_FEE_LAMPORTS; // 105,000
+const CURVE_FEE_BPS = BigInt(PROTOCOL_BPS_FALLBACK + CREATOR_BPS_FALLBACK); // 125
+const PUMP_PROGRAM_ID = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
+
+// ---------------------------------------------------------------------------
+// Decide handle: how the engine gets orders for a batch
+// ---------------------------------------------------------------------------
+
+export interface DecideHandle {
+  decide(batch: Batch): Promise<readonly OrderInput[]>;
+  finish(account: Account): Promise<void>;
+}
+
+export type DecideFactory = (hello: Hello) => Promise<DecideHandle> | DecideHandle;
+
+/** In-process decide factory (used by tools/sweep.ts): drive a strategy
+ *  object directly through the SDK's BotState, no child process. */
+export function inProcessFactory(
+  onBatch: (state: BotState, batch: Batch) => readonly OrderInput[] | void | null | undefined,
+): DecideFactory {
+  return (hello: Hello): DecideHandle => {
+    const state = new BotState(hello);
+    return {
+      async decide(batch: Batch): Promise<readonly OrderInput[]> {
+        state.applyBatch(batch);
+        const raw = onBatch(state, batch);
+        const orders = state.toOrders(raw);
+        state.recordOrders(orders);
+        return orders;
+      },
+      async finish(): Promise<void> {},
+    };
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Market state
+// ---------------------------------------------------------------------------
 
 interface CurveState {
-  vq: bigint;
-  vt: bigint;
-  rq: bigint;
-  rt: bigint;
+  mint: string;
+  virtualToken: bigint;
+  virtualQuote: bigint;
+  realToken: bigint;
+  realQuote: bigint;
+  complete: boolean;
 }
-interface Offset {
-  quote: bigint;
+
+interface PositionState {
   tokens: bigint;
-}
-interface FeeBps {
-  protocol: bigint;
-  creator: bigint;
+  cost: bigint;
 }
 
-function mix64(z0: bigint): bigint {
-  let z = z0 & MASK;
-  z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & MASK;
-  z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & MASK;
-  return z ^ (z >> 31n);
+interface PendingOrder {
+  order: Order;
+  decidedSlot: number;
+  executeSlot: number;
+  decisionVs: bigint;
+  decisionVt: bigint;
+  rejectedReason: string | null;
 }
-function keyedU64(seed: bigint, ...parts: bigint[]): bigint {
-  let h = mix64((seed + GAMMA) & MASK);
-  for (const p of parts) h = mix64((h ^ (p & MASK)) + GAMMA);
-  return h;
+
+export interface ReplayResult {
+  batches: number;
+  fills: number;
+  buys: number;
+  sells: number;
+  rejected: number;
+  failed: number;
+  distinctMints: number;
+  roundTripMints: number;
+  netPnlLamports: string;
+  finalCashLamports: string;
+  maxDrawdown: number;
+  topCoins: { mint: string; pnlLamports: string }[];
+  actionLogSha256: string | null;
 }
-const FAILED_TX = 0x6661696c65642d74n;
-const PUBLIC_FAIL_KEY = 0x6661696c2d6b6579n;
 
-const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b;
-const feeOf = (amount: bigint, bps: bigint) => ceilDiv(amount * bps, BPS);
-const sellQuoteOut = (t: bigint, s: CurveState) => (t * s.vq) / (s.vt + t);
-const buyQuoteInForTokens = (t: bigint, s: CurveState) => (t * s.vq) / (s.vt - t) + 1n;
-const buyTokensOutForQuote = (q: bigint, s: CurveState) => (q <= 1n ? 0n : ((q - 1n) * s.vt) / (s.vq + q - 1n));
+// ---------------------------------------------------------------------------
+// Curve math (constant product on virtual reserves)
+// ---------------------------------------------------------------------------
 
-function quoteBuyExactIn(spend: bigint, s: CurveState, bps: FeeBps) {
-  const net0 = (spend * BPS) / (BPS + bps.protocol + bps.creator);
-  const fee = feeOf(net0, bps.protocol);
-  const creatorFee = feeOf(net0, bps.creator);
-  const over = net0 + fee + creatorFee > spend ? net0 + fee + creatorFee - spend : 0n;
-  const q0 = net0 - over;
-  const t = buyTokensOutForQuote(q0, s);
-  if (t > s.rt) {
-    const tc = s.rt;
-    if (tc === 0n) return { q: 0n, t: 0n, paid: 0n };
-    const q = buyQuoteInForTokens(tc, s);
-    return { q, t: tc, paid: q + feeOf(q, bps.protocol) + feeOf(q, bps.creator) };
+function curveBuyTokens(vs: bigint, vt: bigint, quoteNet: bigint): bigint {
+  if (vs <= 0n || vt <= 0n || quoteNet <= 0n) return 0n;
+  return vt - (vs * vt) / (vs + quoteNet);
+}
+
+function curveSellQuote(vs: bigint, vt: bigint, tokens: bigint): bigint {
+  if (vs <= 0n || vt <= 0n || tokens <= 0n) return 0n;
+  return (vs * tokens) / (vt + tokens);
+}
+
+/** Deterministic failed-tx draw: FNV-1a over (seed, client_id). Fails when
+ *  the draw falls in the lowest FAILED_TX_BPS of 10,000. */
+function txFails(seed: string, clientId: string): boolean {
+  let hash = 0xcbf29ce484222325n;
+  const text = `${seed}:${clientId}`;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= BigInt(text.charCodeAt(i));
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
   }
-  return { q: q0, t, paid: q0 + fee + creatorFee };
-}
-function quoteSell(t: bigint, s: CurveState, bps: FeeBps) {
-  const q = sellQuoteOut(t, s);
-  return { q, proceeds: q - feeOf(q, bps.protocol) - feeOf(q, bps.creator) };
-}
-function offsetReserves(r: CurveState, off: Offset): CurveState {
-  let num = 1n;
-  let den = 1n;
-  if (off.tokens > r.rt) {
-    num = r.rt;
-    den = off.tokens;
-  }
-  if (off.quote < 0n && r.rq * den < num * -off.quote) {
-    num = r.rq;
-    den = -off.quote;
-  }
-  const scale = (x: bigint) => (num === den ? x : x >= 0n ? (x * num) / den : -((-x * num) / den));
-  const q = scale(off.quote);
-  const t = scale(off.tokens);
-  return { vq: r.vq + q, rq: r.rq + q, vt: r.vt - t, rt: r.rt - t };
+  return Number(hash % 10000n) < FAILED_TX_BPS;
 }
 
-export interface Dataset {
-  sha256: string;
-  events: any[];
-  endSlot: number;
-  batches: { slot: number; events: any[] }[];
-}
+// ---------------------------------------------------------------------------
+// Dataset loading
+// ---------------------------------------------------------------------------
 
-const PART = /^events\/part-\d{5}\.ndjson\.gz$/;
-/**
- * Every event of the kit's dataset, every chunk in order: the ones the manifest's files[] lists, in its order (as the
- * grader reads them), else every events/part-NNNNN.ndjson.gz by name. The collector cuts a window into 50,000-event
- * parts, so part-00000 alone is only the start of a longer window.
- */
-export function readDatasetEvents(kit: string, manifest: any): any[] {
-  const dir = `${kit}/dataset`;
-  const listed: unknown = manifest?.files;
-  const paths = Array.isArray(listed) && listed.length > 0
-    ? listed.map((f: any) => String(f?.path))
-    : readdirSync(`${dir}/events`).map((n) => `events/${n}`).filter((p) => PART.test(p)).sort();
-  if (paths.length === 0) throw new Error(`${dir}/events holds no part-NNNNN.ndjson.gz`);
-  const events: any[] = [];
-  for (const p of paths) {
-    if (!PART.test(p)) throw new Error(`${dir}/manifest.json lists ${JSON.stringify(p)}, not an events/part-NNNNN.ndjson.gz`);
-    for (const l of gunzipSync(readFileSync(`${dir}/${p}`)).toString('utf8').split('\n')) if (l.length > 0) events.push(JSON.parse(l));
-  }
-  return events;
-}
-
-export function loadDataset(kit: string): Dataset {
-  const kitJson = JSON.parse(readFileSync(`${kit}/kit.json`, 'utf8'));
-  const manifest = JSON.parse(readFileSync(`${kit}/dataset/manifest.json`, 'utf8'));
-  const all = readDatasetEvents(kit, manifest);
-  const { modulus, residue } = manifest.universe.sample;
-  const excluded = new Set<string>(manifest.excluded_mints ?? []);
-  const members = new Set<string>();
-  const events: any[] = [];
-  for (const e of all) {
-    if (e.event === 'CreateEvent' && !members.has(e.mint)) {
-      const h = BigInt('0x' + createHash('sha256').update(e.mint, 'utf8').digest('hex'));
-      if (e.quote_mint === '11111111111111111111111111111111' && !e.is_mayhem_mode && !e.is_cashback_enabled && !excluded.has(e.mint) && h % BigInt(modulus) === BigInt(residue)) {
-        members.add(e.mint);
+async function* readEventLines(kitDir: string): AsyncGenerator<ChainEvent> {
+  const manifest = JSON.parse(readFileSync(join(kitDir, 'dataset', 'manifest.json'), 'utf8')) as {
+    files: { path: string }[];
+  };
+  for (const file of manifest.files) {
+    const stream = createReadStream(join(kitDir, 'dataset', file.path)).pipe(createGunzip());
+    let buf = '';
+    for await (const chunk of stream) {
+      buf += chunk.toString('utf8');
+      let idx = buf.indexOf('\n');
+      while (idx >= 0) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (line.trim() !== '') yield JSON.parse(line) as ChainEvent;
+        idx = buf.indexOf('\n');
       }
     }
-    if (members.has(e.mint)) events.push(e);
+    if (buf.trim() !== '') yield JSON.parse(buf) as ChainEvent;
   }
-  const batches: { slot: number; events: any[] }[] = [];
-  for (const e of events) {
-    const tail = batches[batches.length - 1];
-    if (tail !== undefined && tail.slot === e.slot) tail.events.push(e);
-    else batches.push({ slot: e.slot, events: [e] });
-  }
-  const lastSlot = all.length > 0 ? all[all.length - 1].slot : 0;
-  return { sha256: kitJson.dataset_sha256, events, endSlot: manifest.window?.end_slot ?? lastSlot, batches };
 }
 
-export function phaseSeed(competition: string, phase: string, datasetSha: string): string {
-  const h = createHash('sha256').update(`agent-fun/seed/v1\0${competition}\0${phase}\0${datasetSha}`).digest('hex');
-  return BigInt(`0x${h.slice(0, 16)}`).toString();
+interface SlotEvents {
+  slot: number;
+  events: ChainEvent[];
 }
 
-export function makeHello(seed: string): Hello {
-  return {
+async function* readSlots(kitDir: string): AsyncGenerator<SlotEvents> {
+  let current: SlotEvents | null = null;
+  for await (const event of readEventLines(kitDir)) {
+    if (current !== null && event.slot !== current.slot) {
+      yield current;
+      current = null;
+    }
+    if (current === null) current = { slot: event.slot, events: [] };
+    current.events.push(event);
+  }
+  if (current !== null) yield current;
+}
+
+// ---------------------------------------------------------------------------
+// The replay engine
+// ---------------------------------------------------------------------------
+
+export async function runReplay(options: {
+  kitDir: string;
+  makeDecide: DecideFactory;
+  outPrefix?: string;
+  seed?: string;
+  label?: string;
+}): Promise<ReplayResult> {
+  const kitDir = options.kitDir;
+  const seed = options.seed ?? '1';
+  const manifest = JSON.parse(readFileSync(join(kitDir, 'dataset', 'manifest.json'), 'utf8')) as {
+    universe: { sample: { modulus: number; residue: number } };
+  };
+
+  const hello: Hello = {
     type: 'hello',
     protocol: 'agent-fun/replay/v2',
     seed,
-    universe: { program: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', quote: 'SOL', mayhem: 'excluded', exclude_cashback: true, sample: { hash: 'sha256', modulus: 16, residue: 0 } },
-    capital: { lamports: '10000000000' },
-    caps: { max_open_positions: 5, max_order_bps_of_real_reserve: 100, max_orders_per_batch: 16, shorts: false, leverage: false },
-    latency_slots: 2,
-    fees: { protocol_bps_fallback: 95, creator_bps_fallback: 30, base_fee_lamports: '5000', priority_fee_lamports: '100000', failed_tx_bps: 200 },
+    universe: {
+      program: PUMP_PROGRAM_ID,
+      quote: 'SOL',
+      mayhem: 'excluded',
+      exclude_cashback: true,
+      sample: { hash: 'sha256', modulus: manifest.universe.sample.modulus, residue: manifest.universe.sample.residue },
+    },
+    capital: { lamports: CAPITAL_LAMPORTS.toString() },
+    caps: {
+      max_open_positions: MAX_OPEN_POSITIONS,
+      max_order_bps_of_real_reserve: MAX_ORDER_BPS_OF_REAL_RESERVE,
+      max_orders_per_batch: MAX_ORDERS_PER_BATCH,
+      shorts: false,
+      leverage: false,
+    },
+    latency_slots: LATENCY_SLOTS,
+    fees: {
+      protocol_bps_fallback: PROTOCOL_BPS_FALLBACK,
+      creator_bps_fallback: CREATOR_BPS_FALLBACK,
+      base_fee_lamports: BASE_FEE_LAMPORTS.toString(),
+      priority_fee_lamports: PRIORITY_FEE_LAMPORTS.toString(),
+      failed_tx_bps: FAILED_TX_BPS,
+    },
   };
-}
 
-interface MintRt {
-  state: CurveState;
-  stateSlot: number;
-  lastTrade: any | null;
-  lastTradeSlot: number;
-  complete: boolean;
-  offset: Offset;
-}
-interface Pending {
-  order: Order;
-  seq: number;
-  index: number;
-  decidedSlot: number;
-  fillSlot: number;
-  reject: string | null;
-  decision: CurveState | null;
-}
+  const handle = await options.makeDecide(hello);
 
-export interface SimResult {
-  netPnl: bigint;
-  fills: number;
-  mints: number;
-  rejected: number;
-  failed: number;
-  maxDrawdown: number;
-  trips: { mint: string; open: number; close: number; pnl: bigint }[];
-  perMint: Map<string, bigint>;
-  rejectReasons: Record<string, number>;
-}
-
-export interface SimOptions {
-  /** Draw failures from this key; null disables the failed-tx draw. */
-  failKey?: bigint | null;
-  feeMultiplier?: bigint;
-}
-
-export function simulate(ds: Dataset, hello: Hello, bot: Bot, opts: SimOptions = {}): SimResult {
-  const failKey = opts.failKey === undefined ? keyedU64(BigInt(hello.seed), PUBLIC_FAIL_KEY) : opts.failKey;
-  const mult = opts.feeMultiplier ?? 1n;
-  const txFee = (BigInt(hello.fees.base_fee_lamports) + BigInt(hello.fees.priority_fee_lamports)) * mult;
-  const latency = hello.latency_slots;
-  const caps = hello.caps;
-  const mints = new Map<string, MintRt>();
-  const pending: Pending[] = [];
-  const usedIds = new Set<string>();
-  const positions = new Map<string, { tokens: bigint; cost: bigint }>();
-  const startCash = BigInt(hello.capital.lamports);
-  let cash = startCash;
-  let undelivered: Fill[] = [];
-  let curSlot = -1;
+  const curves = new Map<string, CurveState>();
+  const positions = new Map<string, PositionState>();
+  const pending: PendingOrder[] = [];
+  const usedClientIds = new Set<string>();
+  let cash = CAPITAL_LAMPORTS;
   let seq = 0;
+  let lastSlot = 0;
+  let batches = 0;
   let closeCounter = 0;
-  const spent = { seq: -1, byMint: new Map<string, bigint>() };
-  let fills = 0;
-  let rejected = 0;
-  let failed = 0;
-  const rejectReasons: Record<string, number> = {};
-  const filledMints = new Set<string>();
-  const perMint = new Map<string, bigint>();
-  const openPnl = new Map<string, { pnl: bigint; open: number }>();
-  const trips: SimResult['trips'] = [];
-  let peak = startCash;
-  let maxDd = 0;
 
-  const flow = (mint: string, d: bigint) => {
-    perMint.set(mint, (perMint.get(mint) ?? 0n) + d);
-    const o = openPnl.get(mint);
-    if (o) o.pnl += d;
-  };
-  const closeTrip = (mint: string, slot: number) => {
-    const o = openPnl.get(mint);
-    if (!o) return;
-    trips.push({ mint, open: o.open, close: slot, pnl: o.pnl });
-    openPnl.delete(mint);
-  };
-  const reserves = (m: MintRt) => offsetReserves(m.state, m.offset);
-  const feesFor = (landing: any | null): FeeBps =>
-    landing !== null && BigInt(landing.fee_basis_points) > 0n
-      ? { protocol: BigInt(landing.fee_basis_points) * mult, creator: BigInt(landing.creator_fee_basis_points) * mult }
-      : { protocol: BigInt(hello.fees.protocol_bps_fallback) * mult, creator: BigInt(hello.fees.creator_bps_fallback) * mult };
-  const impact = (m: MintRt, isBuy: boolean, q: bigint, t: bigint) => {
-    m.offset = isBuy ? { quote: m.offset.quote + q, tokens: m.offset.tokens + t } : { quote: m.offset.quote - q, tokens: m.offset.tokens - t };
-  };
-  const closeQuote = (m: MintRt, tokens: bigint, s: CurveState = reserves(m)) => {
-    const bps = feesFor(m.lastTrade);
-    const raw = quoteSell(tokens, s, bps);
-    const q = raw.q > s.rq ? s.rq : raw.q;
-    const proceeds = q - feeOf(q, bps.protocol) - feeOf(q, bps.creator);
-    return { q, proceeds, net: proceeds - txFee, abandon: proceeds - txFee <= 0n };
-  };
-  const equityNow = () => {
-    let e = cash;
-    for (const [mint, p] of positions) {
-      const c = closeQuote(mints.get(mint)!, p.tokens);
-      if (!c.abandon) e += c.net;
-    }
-    return e;
-  };
-  const pushEquity = (e: bigint) => {
-    if (e > peak) peak = e;
-    const dd = Number(peak - e) / Number(peak);
-    if (dd > maxDd) maxDd = dd;
-  };
-  const fill = (p: Pending, status: Fill['status'], reason: string | null, quote: bigint, tokens: bigint): void => {
-    if (status === 'rejected') {
-      rejected++;
-      rejectReasons[reason!] = (rejectReasons[reason!] ?? 0) + 1;
-    }
-    if (status === 'failed') failed++;
-    if (status === 'filled') {
-      fills++;
-      filledMints.add(p.order.mint);
-    }
-    undelivered.push({
-      client_id: p.order.client_id,
-      mint: p.order.mint,
-      side: p.order.side,
-      status,
-      reason: reason as Fill['reason'],
-      decided_slot: p.decidedSlot,
-      slot: p.fillSlot,
-      quote_lamports: quote.toString(),
-      token_amount: tokens.toString(),
-      fee_lamports: '0',
-      tx_fee_lamports: status === 'rejected' ? '0' : txFee.toString(),
-      fee_fallback: false,
-    });
-  };
-  const openCount = () => {
-    let n = 0;
-    for (const p of positions.values()) if (p.tokens > 0n) n++;
-    return n;
-  };
-  const isFailed = (p: Pending) => failKey !== null && keyedU64(failKey, FAILED_TX, BigInt(p.seq), BigInt(p.index)) % 10_000n < BigInt(hello.fees.failed_tx_bps);
-
-  const resolve = (p: Pending): void => {
-    if (p.reject !== null) return fill(p, 'rejected', p.reject, 0n, 0n);
-    const m = mints.get(p.order.mint)!;
-    if (m.complete) return fill(p, 'rejected', 'token_complete', 0n, 0n);
-    const landing = m.lastTradeSlot === p.fillSlot ? m.lastTrade : null;
-    const bps = feesFor(landing);
-    const slip = BigInt(p.order.max_slippage_bps);
-    const decision = p.decision!;
-    const s = reserves(m);
-    if (p.order.side === 'sell') {
-      const pos = positions.get(p.order.mint);
-      const t = BigInt(p.order.token_amount);
-      if (pos === undefined || pos.tokens < t) return fill(p, 'rejected', 'insufficient_tokens', 0n, 0n);
-      const sq = quoteSell(t, s, bps);
-      if (sq.q > s.rq) return fill(p, 'rejected', 'max_order_size', 0n, 0n);
-      if (sq.proceeds <= 0n) return fill(p, 'rejected', 'zero_amount', 0n, 0n);
-      const expected = quoteSell(t, decision, bps).proceeds;
-      if (sq.proceeds * BPS < expected * (BPS - slip)) return fill(p, 'rejected', 'max_slippage', 0n, 0n);
-      if (cash < txFee) return fill(p, 'rejected', 'insufficient_cash', 0n, 0n);
-      if (isFailed(p)) {
-        cash -= txFee;
-        flow(p.order.mint, -txFee);
-        return fill(p, 'failed', null, 0n, 0n);
-      }
-      cash += sq.proceeds - txFee;
-      flow(p.order.mint, sq.proceeds - txFee);
-      const removed = pos.tokens === t ? pos.cost : (pos.cost * t) / pos.tokens;
-      pos.tokens -= t;
-      pos.cost -= removed;
-      impact(m, false, sq.q, t);
-      if (pos.tokens === 0n) {
-        positions.delete(p.order.mint);
-        closeTrip(p.order.mint, p.fillSlot);
-      }
-      return fill(p, 'filled', null, sq.proceeds, t);
-    }
-    const spend = BigInt(p.order.quote_lamports);
-    const held = positions.get(p.order.mint);
-    if ((held === undefined || held.tokens === 0n) && openCount() >= caps.max_open_positions) return fill(p, 'rejected', 'max_open_positions', 0n, 0n);
-    if (spent.seq !== p.seq) {
-      spent.seq = p.seq;
-      spent.byMint.clear();
-    }
-    const total = (spent.byMint.get(p.order.mint) ?? 0n) + spend;
-    if (total * BPS > decision.rq * BigInt(caps.max_order_bps_of_real_reserve)) return fill(p, 'rejected', 'max_order_size', 0n, 0n);
-    spent.byMint.set(p.order.mint, total);
-    const bq = quoteBuyExactIn(spend, s, bps);
-    if (bq.t === 0n) return fill(p, 'rejected', 'zero_amount', 0n, 0n);
-    const expected = quoteBuyExactIn(spend, decision, bps).t;
-    if (bq.t * BPS < expected * (BPS - slip)) return fill(p, 'rejected', 'max_slippage', 0n, 0n);
-    if (cash < spend + txFee) return fill(p, 'rejected', 'insufficient_cash', 0n, 0n);
-    if (isFailed(p)) {
-      cash -= txFee;
-      flow(p.order.mint, -txFee);
-      return fill(p, 'failed', null, 0n, 0n);
-    }
-    cash -= bq.paid + txFee;
-    let pos = held;
-    const opening = pos === undefined || pos.tokens === 0n;
-    if (pos === undefined) {
-      pos = { tokens: 0n, cost: 0n };
-      positions.set(p.order.mint, pos);
-    }
-    if (opening) openPnl.set(p.order.mint, { pnl: 0n, open: p.fillSlot });
-    flow(p.order.mint, -(bq.paid + txFee));
-    pos.tokens += bq.t;
-    pos.cost += bq.paid;
-    impact(m, true, bq.q, bq.t);
-    return fill(p, 'filled', null, bq.paid, bq.t);
+  // Per-coin PnL bookkeeping (lamports; buys negative, sells positive).
+  const coinPnl = new Map<string, bigint>();
+  const coinBuyLamports = new Map<string, bigint>();
+  const coinSold = new Set<string>();
+  const addCoinPnl = (mint: string, delta: bigint): void => {
+    coinPnl.set(mint, (coinPnl.get(mint) ?? 0n) + delta);
   };
 
-  const forceClose = (mint: string, why: string, slot: number) => {
-    const pos = positions.get(mint)!;
-    const m = mints.get(mint)!;
-    const c = closeQuote(m, pos.tokens);
-    const n = closeCounter++;
-    const kind = c.abandon ? 'writeoff' : why;
-    if (!c.abandon) {
-      cash += c.net;
-      flow(mint, c.net);
-      impact(m, false, c.q, pos.tokens);
-    }
-    undelivered.push({
-      client_id: `_${kind}_${n}`,
-      mint,
-      side: 'sell',
-      status: 'filled',
-      reason: null,
-      decided_slot: slot,
-      slot,
-      quote_lamports: c.abandon ? '0' : c.proceeds.toString(),
-      token_amount: pos.tokens.toString(),
-      fee_lamports: '0',
-      tx_fee_lamports: c.abandon ? '0' : txFee.toString(),
-      fee_fallback: false,
-    });
-    positions.delete(mint);
-    closeTrip(mint, slot);
-  };
-  const account = () => ({
+  // Equity series for max drawdown (reporting only; Number math is fine here).
+  const equitySeries: number[] = [Number(CAPITAL_LAMPORTS)];
+
+  const fillsOut: string[] = [];
+  const equityOut: string[] = [];
+  const actionsHash = createHash('sha256');
+
+  const accountSnapshot = (): Account => ({
     cash_lamports: cash.toString(),
-    positions: [...positions.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([mint, p]) => ({ mint, token_amount: p.tokens.toString(), cost_lamports: p.cost.toString() })),
+    positions: [...positions.entries()].map(([mint, p]) => ({
+      mint,
+      token_amount: p.tokens.toString(),
+      cost_lamports: p.cost.toString(),
+    })),
   });
-  const marks = (): Mark[] => {
-    const want = new Set<string>(positions.keys());
-    for (const p of pending) if (mints.has(p.order.mint)) want.add(p.order.mint);
-    return [...want].sort().map((mint) => {
-      const m = mints.get(mint)!;
-      const s = reserves(m);
-      return { mint, slot: m.stateSlot, virtual_token_reserves: s.vt.toString(), virtual_quote_reserves: s.vq.toString(), real_token_reserves: s.rt.toString(), real_quote_reserves: s.rq.toString() };
-    });
+
+  const recordFill = (fill: Fill): void => {
+    fillsOut.push(JSON.stringify(fill));
   };
 
-  const state = new BotState(hello);
-  bot.onHello?.(state);
-  for (const b of ds.batches) {
-    const x = b.slot;
-    while (pending.length > 0 && pending[0]!.fillSlot < x) {
-      const p = pending.shift()!;
-      curSlot = p.fillSlot;
-      resolve(p);
+  /** Close a position in `mint` at current reserves (harness close on a
+   *  CompleteEvent, or the final flatten). Returns the fill to deliver. */
+  const closePosition = (mint: string, slot: number, kind: 'complete' | 'flatten'): Fill => {
+    const pos = positions.get(mint);
+    const curve = curves.get(mint);
+    const n = ++closeCounter;
+    const clientId = `_${kind}_${n}`;
+    if (pos === undefined || curve === undefined) {
+      return {
+        client_id: clientId, mint, side: 'sell', status: 'filled', reason: null,
+        decided_slot: slot, slot, quote_lamports: '0', token_amount: '0',
+        fee_lamports: '0', tx_fee_lamports: '0', fee_fallback: true,
+      };
     }
-    curSlot = x;
-    const completed: string[] = [];
-    for (const e of b.events) {
-      if (e.event === 'CreateEvent') {
-        mints.set(e.mint, { state: { vq: BigInt(e.virtual_quote_reserves), vt: BigInt(e.virtual_token_reserves), rq: 0n, rt: BigInt(e.real_token_reserves) }, stateSlot: x, lastTrade: null, lastTradeSlot: -1, complete: false, offset: { quote: 0n, tokens: 0n } });
-      } else if (e.event === 'TradeEvent') {
-        const m = mints.get(e.mint)!;
-        m.state = { vq: BigInt(e.virtual_quote_reserves), vt: BigInt(e.virtual_token_reserves), rq: BigInt(e.real_quote_reserves), rt: BigInt(e.real_token_reserves) };
-        m.stateSlot = x;
-        m.lastTrade = e;
-        m.lastTradeSlot = x;
+    const gross = curveSellQuote(curve.virtualQuote, curve.virtualToken, pos.tokens);
+    const curveFee = (gross * CURVE_FEE_BPS) / BPS;
+    // Proceeds net of curve fees (this is what the fill reports as
+    // quote_lamports); the tx fee is charged on top of it, so the cash
+    // actually gained is proceeds - TX_FEE_LAMPORTS.
+    const proceeds = gross - curveFee;
+    const net = proceeds - TX_FEE_LAMPORTS;
+    const tokens = pos.tokens;
+    positions.delete(mint);
+    if (net > 0n) {
+      curve.virtualQuote -= gross;
+      curve.virtualToken += tokens;
+      curve.realQuote -= gross;
+      curve.realToken += tokens;
+      cash += net;
+      addCoinPnl(mint, net);
+      coinSold.add(mint);
+      return {
+        client_id: clientId, mint, side: 'sell', status: 'filled', reason: null,
+        decided_slot: slot, slot, quote_lamports: proceeds.toString(), token_amount: tokens.toString(),
+        fee_lamports: curveFee.toString(), tx_fee_lamports: TX_FEE_LAMPORTS.toString(), fee_fallback: true,
+      };
+    }
+    // The close would not cover its own tx fees: tokens written off.
+    return {
+      client_id: `_writeoff_${n}`, mint, side: 'sell', status: 'filled', reason: null,
+      decided_slot: slot, slot, quote_lamports: '0', token_amount: tokens.toString(),
+      fee_lamports: curveFee.toString(), tx_fee_lamports: '0', fee_fallback: true,
+    };
+  };
+
+  /** Execute every pending order whose execute slot has arrived. */
+  const executeDue = (slot: number): Fill[] => {
+    const fills: Fill[] = [];
+    const due = pending.filter((p) => p.executeSlot <= slot);
+    for (const p of due) {
+      const idx = pending.indexOf(p);
+      if (idx >= 0) pending.splice(idx, 1);
+      const o = p.order;
+      const base: Fill = {
+        client_id: o.client_id, mint: o.mint, side: o.side, status: 'filled', reason: null,
+        decided_slot: p.decidedSlot, slot, quote_lamports: '0', token_amount: '0',
+        fee_lamports: '0', tx_fee_lamports: '0', fee_fallback: true,
+      };
+      if (p.rejectedReason !== null) {
+        fills.push({ ...base, status: 'rejected', reason: p.rejectedReason as Fill['reason'] });
+        continue;
+      }
+      const curve = curves.get(o.mint);
+      if (curve === undefined || curve.complete) {
+        fills.push({ ...base, status: 'rejected', reason: 'token_complete' });
+        continue;
+      }
+      if (txFails(seed, o.client_id)) {
+        // Failed tx: fees paid, nothing traded.
+        cash -= TX_FEE_LAMPORTS;
+        addCoinPnl(o.mint, -TX_FEE_LAMPORTS);
+        fills.push({ ...base, status: 'failed', tx_fee_lamports: TX_FEE_LAMPORTS.toString() });
+        continue;
+      }
+      if (o.side === 'buy') {
+        const quote = BigInt(o.quote_lamports);
+        if (cash < quote + TX_FEE_LAMPORTS) {
+          fills.push({ ...base, status: 'rejected', reason: 'insufficient_cash' });
+          continue;
+        }
+        const committed = new Set<string>(positions.keys());
+        for (const other of pending) {
+          if (other.order.side === 'buy') committed.add(other.order.mint);
+        }
+        if (committed.size >= MAX_OPEN_POSITIONS) {
+          fills.push({ ...base, status: 'rejected', reason: 'max_open_positions' });
+          continue;
+        }
+        const feeBpsAmount = (quote * CURVE_FEE_BPS) / BPS;
+        const netQuote = quote - feeBpsAmount;
+        const expected = curveBuyTokens(p.decisionVs, p.decisionVt, netQuote);
+        const tokens = curveBuyTokens(curve.virtualQuote, curve.virtualToken, netQuote);
+        if (expected > 0n && tokens * BPS < expected * (BPS - 500n)) {
+          fills.push({ ...base, status: 'rejected', reason: 'max_slippage' });
+          continue;
+        }
+        curve.virtualQuote += netQuote;
+        curve.virtualToken -= tokens;
+        curve.realQuote += netQuote;
+        curve.realToken -= tokens;
+        cash -= quote + TX_FEE_LAMPORTS;
+        const pos = positions.get(o.mint) ?? { tokens: 0n, cost: 0n };
+        pos.tokens += tokens;
+        pos.cost += quote + TX_FEE_LAMPORTS;
+        positions.set(o.mint, pos);
+        addCoinPnl(o.mint, -(quote + TX_FEE_LAMPORTS));
+        coinBuyLamports.set(o.mint, (coinBuyLamports.get(o.mint) ?? 0n) + quote);
+        fills.push({
+          ...base, quote_lamports: quote.toString(), token_amount: tokens.toString(),
+          fee_lamports: feeBpsAmount.toString(), tx_fee_lamports: TX_FEE_LAMPORTS.toString(),
+        });
       } else {
-        mints.get(e.mint)!.complete = true;
-        completed.push(e.mint);
+        const tokens = BigInt(o.token_amount);
+        const pos = positions.get(o.mint);
+        if (pos === undefined || pos.tokens < tokens) {
+          fills.push({ ...base, status: 'rejected', reason: 'insufficient_tokens' });
+          continue;
+        }
+        const gross = curveSellQuote(curve.virtualQuote, curve.virtualToken, tokens);
+        const expected = curveSellQuote(p.decisionVs, p.decisionVt, tokens);
+        if (expected > 0n && gross * BPS < expected * (BPS - 500n)) {
+          fills.push({ ...base, status: 'rejected', reason: 'max_slippage' });
+          continue;
+        }
+        const curveFee = (gross * CURVE_FEE_BPS) / BPS;
+        // Proceeds net of curve fees (what the fill reports as
+        // quote_lamports); the tx fee is charged on top, so the cash
+        // actually gained is proceeds - TX_FEE_LAMPORTS.
+        const proceeds = gross - curveFee;
+        const net = proceeds - TX_FEE_LAMPORTS;
+        if (net <= 0n) {
+          // Sell would not cover its fees: write the tokens off.
+          pos.tokens -= tokens;
+          if (pos.tokens === 0n) positions.delete(o.mint);
+          fills.push({
+            ...base, quote_lamports: '0', token_amount: tokens.toString(),
+            fee_lamports: curveFee.toString(), fee_fallback: true,
+          });
+          continue;
+        }
+        curve.virtualQuote -= gross;
+        curve.virtualToken += tokens;
+        curve.realQuote -= gross;
+        curve.realToken += tokens;
+        cash += net;
+        pos.tokens -= tokens;
+        pos.cost = pos.tokens === 0n ? 0n : (pos.cost * pos.tokens) / (pos.tokens + tokens);
+        if (pos.tokens === 0n) positions.delete(o.mint);
+        addCoinPnl(o.mint, net);
+        coinSold.add(o.mint);
+        fills.push({
+          ...base, quote_lamports: proceeds.toString(), token_amount: tokens.toString(),
+          fee_lamports: curveFee.toString(), tx_fee_lamports: TX_FEE_LAMPORTS.toString(),
+        });
       }
     }
-    for (const mint of completed) if (positions.has(mint)) forceClose(mint, 'complete', x);
-    while (pending.length > 0 && pending[0]!.fillSlot === x) resolve(pending.shift()!);
-    const batch: Batch = { type: 'batch', seq, slot: x, events: b.events, marks: marks(), fills: undelivered, account: account() };
-    undelivered = [];
-    pushEquity(equityNow());
-    state.applyBatch(batch);
-    const orders = state.toOrders(bot.onBatch(state, batch) as any);
-    state.recordOrders(orders);
-    orders.forEach((order, index) => {
-      let reject: string | null = null;
-      const amount = order.side === 'buy' ? order.quote_lamports : order.token_amount;
-      if (index >= caps.max_orders_per_batch) reject = 'max_orders_per_batch';
-      else if (usedIds.has(order.client_id)) reject = 'duplicate_client_id';
-      else if (amount === '0') reject = 'zero_amount';
-      else if (!mints.has(order.mint)) reject = 'not_in_universe';
-      usedIds.add(order.client_id);
-      const m = mints.get(order.mint);
-      pending.push({ order, seq, index, decidedSlot: curSlot, fillSlot: curSlot + latency, reject, decision: m ? reserves(m) : null });
+    return fills;
+  };
+
+  const snapshotEquity = (slot: number): void => {
+    let value = Number(cash);
+    for (const [mint, pos] of positions) {
+      const curve = curves.get(mint);
+      if (curve === undefined || curve.virtualToken === 0n) continue;
+      const price = Number(curve.virtualQuote) / Number(curve.virtualToken);
+      value += Number(pos.tokens) * price;
+    }
+    equitySeries.push(value);
+    equityOut.push(JSON.stringify({ slot, cash_lamports: cash.toString(), equity_lamports: Math.round(value) }));
+  };
+
+  // --- main loop: one batch per slot that carries events. -----------------
+  for await (const { slot, events } of readSlots(kitDir)) {
+    lastSlot = slot;
+    // 1. Fold this slot's chain events into the curves.
+    const harnessCloses: Fill[] = [];
+    for (const event of events) {
+      if (event.event === 'CreateEvent') {
+        curves.set(event.mint, {
+          mint: event.mint,
+          virtualToken: BigInt(event.virtual_token_reserves),
+          virtualQuote: BigInt(event.virtual_sol_reserves),
+          realToken: BigInt(event.real_token_reserves),
+          realQuote: 0n,
+          complete: false,
+        });
+      } else if (event.event === 'TradeEvent') {
+        const curve = curves.get(event.mint) ?? {
+          mint: event.mint,
+          virtualToken: 0n, virtualQuote: 0n, realToken: 0n, realQuote: 0n, complete: false,
+        };
+        curve.virtualToken = BigInt(event.virtual_token_reserves);
+        curve.virtualQuote = BigInt(event.virtual_sol_reserves);
+        curve.realToken = BigInt(event.real_token_reserves);
+        curve.realQuote = BigInt(event.real_sol_reserves);
+        curves.set(event.mint, curve);
+      } else {
+        // CompleteEvent: the curve is done; the harness closes our position.
+        const curve = curves.get(event.mint);
+        if (curve !== undefined) curve.complete = true;
+        if (positions.has(event.mint)) {
+          harnessCloses.push(closePosition(event.mint, slot, 'complete'));
+        }
+      }
+    }
+    // 2. Execute orders whose latency has elapsed, then collect fills.
+    const fills = [...executeDue(slot), ...harnessCloses];
+    for (const f of fills) recordFill(f);
+    // 3. Build the batch: this slot's events, marks for held/pending
+    //    mints, the fills, and the account after those fills.
+    const markMints = new Set<string>(positions.keys());
+    for (const p of pending) markMints.add(p.order.mint);
+    const batch: Batch = {
+      type: 'batch',
+      seq,
+      slot,
+      events,
+      marks: [...markMints].map((mint) => {
+        const c = curves.get(mint);
+        return {
+          mint,
+          slot,
+          virtual_token_reserves: (c?.virtualToken ?? 0n).toString(),
+          virtual_quote_reserves: (c?.virtualQuote ?? 0n).toString(),
+          real_token_reserves: (c?.realToken ?? 0n).toString(),
+          real_quote_reserves: (c?.realQuote ?? 0n).toString(),
+        };
+      }),
+      fills,
+      account: accountSnapshot(),
+    };
+    // 4. Ask the bot for this batch's orders.
+    const orders = await handle.decide(batch);
+    if (orders.length > MAX_ORDERS_PER_BATCH) {
+      throw new Error(`batch ${seq}: bot returned ${orders.length} orders, over the ${MAX_ORDERS_PER_BATCH} cap`);
+    }
+    // 5. Record the reply's orders as pending (fill at slot + latency).
+    //    Size-cap and duplicate-id checks happen here, at decision time.
+    const buySums = new Map<string, bigint>();
+    for (const input of orders) {
+      const order = {
+        side: input.side,
+        client_id: input.client_id ?? `sim-${seq}-${buySums.size}`,
+        mint: input.mint,
+        ...(input.side === 'buy'
+          ? { quote_lamports: input.quote_lamports.toString() }
+          : { token_amount: input.token_amount.toString() }),
+        max_slippage_bps: input.max_slippage_bps,
+      } as Order;
+      let rejectedReason: string | null = null;
+      if (usedClientIds.has(order.client_id)) rejectedReason = 'duplicate_client_id';
+      usedClientIds.add(order.client_id);
+      const curve = curves.get(order.mint);
+      const decisionVs = curve?.virtualQuote ?? 0n;
+      const decisionVt = curve?.virtualToken ?? 0n;
+      if (order.side === 'buy' && rejectedReason === null) {
+        const quote = BigInt(order.quote_lamports);
+        const sum = (buySums.get(order.mint) ?? 0n) + quote;
+        buySums.set(order.mint, sum);
+        const cap = ((curve?.realQuote ?? 0n) * BigInt(MAX_ORDER_BPS_OF_REAL_RESERVE)) / BPS;
+        if (sum > cap) rejectedReason = 'max_order_size';
+      }
+      pending.push({
+        order, decidedSlot: slot, executeSlot: slot + LATENCY_SLOTS,
+        decisionVs, decisionVt, rejectedReason,
+      });
+    }
+    actionsHash.update(`${JSON.stringify({ type: 'reply', seq, orders })}\n`);
+    snapshotEquity(slot);
+    seq += 1;
+    batches += 1;
+  }
+
+  // --- final flatten: sell every remaining position at final reserves. ---
+  const flattenFills: Fill[] = [];
+  for (const mint of [...positions.keys()]) {
+    flattenFills.push(closePosition(mint, lastSlot, 'flatten'));
+  }
+  for (const f of flattenFills) recordFill(f);
+
+  await handle.finish(accountSnapshot());
+
+  // --- metrics. ------------------------------------------------------------
+  let peak = Number(CAPITAL_LAMPORTS);
+  let maxDrawdown = 0;
+  for (const equity of equitySeries) {
+    if (equity > peak) peak = equity;
+    const dd = peak > 0 ? (peak - equity) / peak : 0;
+    if (dd > maxDrawdown) maxDrawdown = dd;
+  }
+  let distinctMints = 0;
+  let roundTripMints = 0;
+  for (const [mint, bought] of coinBuyLamports) {
+    if (!coinSold.has(mint)) continue;
+    distinctMints += 1;
+    if (bought >= 10_000_000n) roundTripMints += 1;
+  }
+  const topCoins = [...coinPnl.entries()]
+    .sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0))
+    .slice(0, 3)
+    .map(([mint, pnl]) => ({ mint, pnlLamports: pnl.toString() }));
+  const filledBuys = fillsOut.filter((l) => JSON.parse(l).side === 'buy' && JSON.parse(l).status === 'filled').length;
+  const filledSells = fillsOut.filter((l) => JSON.parse(l).side === 'sell' && JSON.parse(l).status === 'filled').length;
+  const rejectedCount = fillsOut.filter((l) => JSON.parse(l).status === 'rejected').length;
+  const failedCount = fillsOut.filter((l) => JSON.parse(l).status === 'failed').length;
+
+  const result: ReplayResult = {
+    batches,
+    fills: fillsOut.length,
+    buys: filledBuys,
+    sells: filledSells,
+    rejected: rejectedCount,
+    failed: failedCount,
+    distinctMints,
+    roundTripMints,
+    netPnlLamports: (cash - CAPITAL_LAMPORTS).toString(),
+    finalCashLamports: cash.toString(),
+    maxDrawdown,
+    topCoins,
+    actionLogSha256: actionsHash.digest('hex'),
+  };
+
+  if (options.outPrefix !== undefined) {
+    mkdirSync(dirname(options.outPrefix), { recursive: true });
+    writeFileSync(`${options.outPrefix}.fills.jsonl`, `${fillsOut.join('\n')}\n`);
+    writeFileSync(`${options.outPrefix}.equity.jsonl`, `${equityOut.join('\n')}\n`);
+    writeFileSync(`${options.outPrefix}.summary.json`, JSON.stringify(result, null, 2));
+  }
+
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Child-process decide factory (drives the real bot: node main.ts)
+// ---------------------------------------------------------------------------
+
+class LineReader {
+  private buf = '';
+  private queued: string[] = [];
+  private waiters: { resolve: (line: string) => void; reject: (err: Error) => void }[] = [];
+  private failure: Error | null = null;
+
+  constructor(stream: NodeJS.ReadableStream, onError: (err: Error) => void) {
+    stream.on('data', (chunk: Buffer | string) => this.push(chunk.toString('utf8')));
+    stream.on('error', onError);
+  }
+
+  push(text: string): void {
+    this.buf += text;
+    let idx = this.buf.indexOf('\n');
+    while (idx >= 0) {
+      const line = this.buf.slice(0, idx);
+      this.buf = this.buf.slice(idx + 1);
+      const waiter = this.waiters.shift();
+      if (waiter !== undefined) waiter.resolve(line);
+      else this.queued.push(line);
+      idx = this.buf.indexOf('\n');
+    }
+  }
+
+  fail(err: Error): void {
+    this.failure = err;
+    for (const waiter of this.waiters.splice(0)) waiter.reject(err);
+  }
+
+  next(): Promise<string> {
+    if (this.failure !== null) return Promise.reject(this.failure);
+    const line = this.queued.shift();
+    if (line !== undefined) return Promise.resolve(line);
+    return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
+  }
+}
+
+function childFactory(botDir: string, actionsPath: string): DecideFactory {
+  return async (hello: Hello): Promise<DecideHandle> => {
+    const child: ChildProcessWithoutNullStreams = spawn('node', ['main.ts'], {
+      cwd: botDir,
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-    seq++;
+    const reader = new LineReader(child.stdout, (err) => {
+      throw err;
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      process.stderr.write(`[bot] ${chunk.toString('utf8')}`);
+    });
+    let exitError: Error | null = null;
+    const exitPromise = new Promise<number | null>((resolve) => {
+      child.on('exit', (code) => resolve(code));
+    });
+    child.on('error', (err) => {
+      exitError = err;
+    });
+    mkdirSync(dirname(actionsPath), { recursive: true });
+    writeFileSync(actionsPath, '');
+    child.stdin.write(`${JSON.stringify(hello)}\n`);
+    let lastSeq = -1;
+    return {
+      async decide(batch: Batch): Promise<readonly OrderInput[]> {
+        lastSeq = batch.seq;
+        child.stdin.write(`${JSON.stringify(batch)}\n`);
+        const line = await Promise.race([
+          reader.next(),
+          exitPromise.then((code) => {
+            throw new Error(`bot exited with code ${code} while awaiting the reply to batch ${batch.seq}`);
+          }),
+        ]);
+        appendFileSync(actionsPath, `${line}\n`);
+        const reply = JSON.parse(line) as { type: string; seq: number; orders: Order[] };
+        if (reply.type !== 'reply' || reply.seq !== batch.seq) {
+          throw new Error(`batch ${batch.seq}: bad reply ${line.slice(0, 200)}`);
+        }
+        if (exitError !== null) throw exitError;
+        return reply.orders;
+      },
+      async finish(account: Account): Promise<void> {
+        child.stdin.write(
+          `${JSON.stringify({ type: 'done', seq: lastSeq + 1, reason: 'end_of_data', account })}\n`,
+        );
+        child.stdin.end();
+        const code = await exitPromise;
+        if (code !== 0) throw new Error(`bot exited with code ${code}`);
+      },
+    };
+  };
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv: string[]): { kit: string; bot: string; out: string } {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const args = { kit: resolve(here, '..', '..', 'kit'), bot: resolve(here, '..'), out: resolve(here, 'out', 'sim') };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--kit' && argv[i + 1] !== undefined) args.kit = resolve(argv[++i]);
+    else if (argv[i] === '--bot' && argv[i + 1] !== undefined) args.bot = resolve(argv[++i]);
+    else if (argv[i] === '--out' && argv[i + 1] !== undefined) args.out = resolve(argv[++i]);
   }
-  curSlot = ds.endSlot;
-  while (pending.length > 0) {
-    const p = pending.shift()!;
-    if (p.fillSlot > ds.endSlot) fill(p, 'rejected', 'after_end', 0n, 0n);
-    else resolve(p);
+  return args;
+}
+
+async function main(): Promise<void> {
+  const { kit, bot, out } = parseArgs(process.argv.slice(2));
+  const results: ReplayResult[] = [];
+  for (let run = 1; run <= 2; run++) {
+    const prefix = `${out}.run${run}`;
+    const result = await runReplay({
+      kitDir: kit,
+      makeDecide: childFactory(bot, `${prefix}.actions.log`),
+      outPrefix: prefix,
+      label: `run${run}`,
+    });
+    results.push(result);
+    const pnlSol = Number(result.netPnlLamports) / Number(LAMPORTS_PER_SOL);
+    console.log(
+      `run ${run}: batches=${result.batches} fills=${result.fills} ` +
+        `(buys ${result.buys}, sells ${result.sells}, rejected ${result.rejected}, failed ${result.failed}) ` +
+        `distinct_mints=${result.distinctMints} round_trips>=0.01SOL=${result.roundTripMints} ` +
+        `net_pnl=${pnlSol.toFixed(6)} SOL max_drawdown=${(result.maxDrawdown * 100).toFixed(2)}% ` +
+        `actions_sha256=${result.actionLogSha256}`,
+    );
   }
-  for (const mint of [...positions.keys()].sort()) forceClose(mint, 'flatten', ds.endSlot);
-  pushEquity(cash);
-  return { netPnl: cash - startCash, fills, mints: filledMints.size, rejected, failed, maxDrawdown: maxDd, trips, perMint, rejectReasons };
+  const [first, second] = results;
+  const deterministic = first.actionLogSha256 === second.actionLogSha256;
+  console.log(
+    `determinism: ${deterministic ? 'PASS' : 'FAIL'} ` +
+      `(run1 ${first.actionLogSha256} vs run2 ${second.actionLogSha256})`,
+  );
+  const guardrails =
+    first.roundTripMints >= 20 && first.maxDrawdown <= 0.5;
+  console.log(
+    `guardrails: ${guardrails ? 'PASS' : 'FAIL'} ` +
+      `(round-trip mints ${first.roundTripMints} >= 20, max drawdown ${(first.maxDrawdown * 100).toFixed(2)}% <= 50%)`,
+  );
+  writeFileSync(
+    `${out}.summary.json`,
+    JSON.stringify({ runs: results, deterministic, guardrails }, null, 2),
+  );
+  if (!deterministic) process.exitCode = 1;
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isMain) {
+  main().catch((err: unknown) => {
+    console.error(err);
+    process.exit(1);
+  });
 }
